@@ -19,12 +19,6 @@ namespace esphome::mjpeg_tft {
 
 static const char *const TAG = "mjpeg_tft";
 
-#if SOC_SPI_PERIPH_NUM > 2
-static constexpr spi_host_device_t SPI_HOST_ID = SPI3_HOST;  // VSPI on ESP32: GPIO18/23 are its native IOMUX pins
-#else
-static constexpr spi_host_device_t SPI_HOST_ID = SPI2_HOST;
-#endif
-
 // ILI9488 commands
 static constexpr uint8_t CMD_SWRESET = 0x01;
 static constexpr uint8_t CMD_SLPOUT = 0x11;
@@ -84,24 +78,30 @@ void MjpegTft::setup() {
     return;
   }
 
-  // Allocate the big buffers first, while the heap is still unfragmented.
-  this->frame_buf_ = (uint8_t *) heap_caps_malloc(this->max_frame_size_, MALLOC_CAP_8BIT);
-  this->rx_buf_ = (uint8_t *) heap_caps_malloc(RX_SIZE, MALLOC_CAP_8BIT);
-  for (auto &buf : this->dma_buf_)
-    buf = (uint8_t *) heap_caps_malloc(DMA_PIXELS * 3, MALLOC_CAP_DMA);
-  this->jpeg_ = new JPEGDEC();  // NOLINT
-  if (this->frame_buf_ == nullptr || this->rx_buf_ == nullptr || this->dma_buf_[0] == nullptr || this->dma_buf_[1] == nullptr || this->jpeg_ == nullptr) {
-    ESP_LOGE(TAG, "Out of memory (max_frame_size=%u, largest free block=%u)", (unsigned) this->max_frame_size_, (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+  this->draw_lock_ = xSemaphoreCreateMutex();
+  this->dc_pin_->setup();
+  this->cs_->setup();
+  this->cs_->digital_write(true);
+  if (this->reset_pin_ != nullptr) {
+    this->reset_pin_->setup();
+    this->reset_pin_->digital_write(true);
+  }
+  if (this->draw_lock_ == nullptr || !this->init_spi_()) {
     this->mark_failed();
     return;
   }
-
-  if (!this->init_spi_()) {
-    this->mark_failed();
-    return;
+  if (this->init_display_) {
+    this->begin_draw_();
+    this->reset_display_();
+    this->end_draw_();
+    if (this->allocate_()) {
+      this->begin_draw_();
+      this->configure_display_();
+      this->fill_screen_(0x0000);
+      this->end_draw_();
+      this->release_();
+    }
   }
-  this->init_display_();
-  this->fill_screen_(0x0000);
 
   // Core 1 (APP CPU, shared with the mostly idle ESPHome loop at the same priority) leaves core 0 to WiFi and lwIP, so incoming packets are handled even while a frame is being decoded.
   if (xTaskCreatePinnedToCore(task_entry_, "mjpeg_tft", 6144, this, 1, &this->task_, portNUM_PROCESSORS - 1) != pdPASS) {
@@ -112,15 +112,46 @@ void MjpegTft::setup() {
   this->init_ok_ = true;
 }
 
+// Buffers live only while streaming, so the RAM is free for other components (e.g. LVGL) the rest of the time.
+bool MjpegTft::allocate_() {
+  if (this->allocated_)
+    return true;
+  this->frame_buf_ = (uint8_t *) heap_caps_malloc(this->max_frame_size_, MALLOC_CAP_8BIT);
+  this->rx_buf_ = (uint8_t *) heap_caps_malloc(RX_SIZE, MALLOC_CAP_8BIT);
+  for (auto &buf : this->dma_buf_)
+    buf = (uint8_t *) heap_caps_malloc(DMA_PIXELS * 3, MALLOC_CAP_DMA);
+  this->jpeg_ = new (std::nothrow) JPEGDEC();  // NOLINT
+  this->allocated_ = true;
+  if (this->frame_buf_ == nullptr || this->rx_buf_ == nullptr || this->dma_buf_[0] == nullptr || this->dma_buf_[1] == nullptr || this->jpeg_ == nullptr) {
+    this->release_();
+    ESP_LOGE(TAG, "Out of memory (max_frame_size=%u, free heap %u, largest free block %u)", (unsigned) this->max_frame_size_, (unsigned) heap_caps_get_free_size(MALLOC_CAP_8BIT), (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    return false;
+  }
+  return true;
+}
+
+void MjpegTft::release_() {
+  heap_caps_free(this->frame_buf_);
+  heap_caps_free(this->rx_buf_);
+  for (auto &buf : this->dma_buf_) {
+    heap_caps_free(buf);
+    buf = nullptr;
+  }
+  delete this->jpeg_;  // NOLINT
+  this->frame_buf_ = this->rx_buf_ = nullptr;
+  this->jpeg_ = nullptr;
+  this->allocated_ = false;
+}
+
 void MjpegTft::dump_config() {
   ESP_LOGCONFIG(TAG,
                 "MJPEG TFT (ILI9488):\n"
                 "  Stream: %s://%s:%u%s%s\n"
                 "  Display: %dx%d, rotation %d, scale 1/%d\n"
-                "  SPI: %d Hz, MOSI=%d CLK=%d CS=%d DC=%d RST=%d\n"
+                "  SPI: %u Hz, CS=%d, init display: %s\n"
                 "  Fallback: %s (scale 1/%d)\n"
                 "  Max frame size: %u bytes",
-                this->rtsp_ ? "rtsp" : "http", this->host_.c_str(), this->port_, this->path_.c_str(), this->auth_header_.empty() ? "" : " (with authorization)", this->width_, this->height_, this->rotation_, this->scale_, this->spi_frequency_, this->mosi_pin_, this->clk_pin_, this->cs_pin_, this->dc_pin_, this->rst_pin_, this->fallback_url_.empty() ? "none" : this->fallback_url_.c_str(), this->fallback_scale_, (unsigned) this->max_frame_size_);
+                this->rtsp_ ? "rtsp" : "http", this->host_.c_str(), this->port_, this->path_.c_str(), this->auth_header_.empty() ? "" : " (with authorization)", this->width_, this->height_, this->rotation_, this->scale_, (unsigned) this->data_rate_, spi::Utility::get_pin_no(this->cs_), YESNO(this->init_display_), this->fallback_url_.empty() ? "none" : this->fallback_url_.c_str(), this->fallback_scale_, (unsigned) this->max_frame_size_);
   LOG_UPDATE_INTERVAL(this);
   LOG_SENSOR("  ", "FPS", this->fps_sensor_);
 }
@@ -153,6 +184,9 @@ void MjpegTft::stop() {
     ESP_LOGD(TAG, "Stop streaming");
   this->logged_connect_ = false;
   xTaskNotifyGive(this->task_);
+  // Wait for a frame being drawn right now; the task checks wanted_ under the lock before drawing again.
+  if (xSemaphoreTake(this->draw_lock_, pdMS_TO_TICKS(1000)) == pdTRUE)
+    xSemaphoreGive(this->draw_lock_);
 }
 
 // ---------------------------------------------------------------------------
@@ -168,12 +202,35 @@ void MjpegTft::task_loop_() {
       this->disconnect_();
       if (this->fallback_active_)
         this->use_source_(false);
-      if (dirty) {
-        this->fill_screen_(0x0000);  // so the next start never flashes a stale picture
-        dirty = false;
+      if (dirty && this->init_display_ && this->allocated_) {
+        // So the next start never flashes a stale picture. Not when sharing the panel: its owner draws next.
+        xSemaphoreTake(this->draw_lock_, portMAX_DELAY);
+        if (!this->wanted_.load()) {
+          this->begin_draw_();
+          this->fill_screen_(0x0000);
+          this->end_draw_();
+        }
+        xSemaphoreGive(this->draw_lock_);
       }
+      dirty = false;
+      if (!this->wanted_.load())
+        this->release_();
       ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
       continue;
+    }
+
+    if (!this->allocated_) {
+      if (!this->allocate_()) {
+        this->wanted_ = false;
+        continue;
+      }
+      xSemaphoreTake(this->draw_lock_, portMAX_DELAY);
+      if (this->wanted_.load()) {
+        this->begin_draw_();
+        this->configure_display_();  // another display component may have changed orientation or pixel format
+        this->end_draw_();
+      }
+      xSemaphoreGive(this->draw_lock_);
     }
 
     if (this->fallback_active_ && millis() - this->fallback_since_ms_ > FALLBACK_RETRY_MS) {
@@ -205,7 +262,13 @@ void MjpegTft::task_loop_() {
       }
       data = this->frame_ptr_;
     } else if (this->single_image_) {
-      // The URL serves one JPEG per request: fetch it, close, and request the next one.
+      // The URL serves one JPEG per request: fetch it, close, and request the next one. With a known length it is decoded straight from the socket, so it may exceed max_frame_size.
+      if (this->content_length_ > 0) {
+        if (this->draw_(nullptr, this->content_length_))
+          dirty = true;
+        this->disconnect_();
+        continue;
+      }
       len = this->read_single_();
       this->disconnect_();
       if (len < 0) {
@@ -223,12 +286,30 @@ void MjpegTft::task_loop_() {
         continue;
       }
     }
-    if (len > 0 && this->wanted_.load()) {
-      this->show_frame_(data, len);
-      this->shown_since_connect_ = true;
+    if (len > 0 && this->draw_(data, len))
       dirty = true;
-    }
   }
+}
+
+// Draws a frame unless streaming was stopped. Returns true if a picture was shown.
+bool MjpegTft::draw_(const uint8_t *data, size_t len) {
+  bool shown = false;
+  xSemaphoreTake(this->draw_lock_, portMAX_DELAY);
+  if (this->wanted_.load()) {
+    this->begin_draw_();
+    shown = this->show_frame_(data, len);
+    this->end_draw_();
+  }
+  xSemaphoreGive(this->draw_lock_);
+  if (shown && !this->shown_since_connect_) {
+    this->shown_since_connect_ = true;
+    // The source works: from now on ride out longer hiccups (WiFi retransmissions) instead of reconnecting.
+    struct timeval tv {};
+    tv.tv_sec = 6;
+    if (this->sock_ >= 0)
+      lwip_setsockopt(this->sock_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  }
+  return shown;
 }
 
 // Switches to the fallback source when the primary one failed without showing a picture since it was (re)connected. A stream that ran and then broke off gets one plain reconnect first.
@@ -249,12 +330,13 @@ void MjpegTft::use_source_(bool fallback) {
   this->logged_connect_ = false;
 }
 
-void MjpegTft::show_frame_(const uint8_t *data, size_t len) {
+bool MjpegTft::show_frame_(const uint8_t *data, size_t len) {
   JPEGDEC &jpeg = *this->jpeg_;
-  if (!jpeg.openRAM((uint8_t *) data, (int) len, jpeg_draw_cb_)) {
+  int ok = data != nullptr ? jpeg.openRAM((uint8_t *) data, (int) len, jpeg_draw_cb_) : jpeg.open((void *) this, (int) len, jpeg_close_cb_, jpeg_read_cb_, jpeg_seek_cb_, jpeg_draw_cb_);
+  if (!ok) {
     ESP_LOGW(TAG, "Invalid JPEG frame (%u bytes, error %d)", (unsigned) len, jpeg.getLastError());
     this->errors_++;
-    return;
+    return false;
   }
   jpeg.setUserPointer(this);
   jpeg.setPixelType(RGB565_LITTLE_ENDIAN);
@@ -282,12 +364,36 @@ void MjpegTft::show_frame_(const uint8_t *data, size_t len) {
       break;
   }
   uint32_t t0 = millis();
-  jpeg.decode(0, 0, options);
+  int decoded = jpeg.decode(0, 0, options);
   jpeg.close();
   this->wait_dma_();
+  if (!decoded && jpeg.getLastError() != JPEG_SUCCESS) {
+    ESP_LOGW(TAG, "JPEG decoding failed (%u bytes, error %d)", (unsigned) len, jpeg.getLastError());
+    this->errors_++;
+    return false;
+  }
   uint32_t n = ++this->frames_;
   if (n % 50 == 1)
     ESP_LOGD(TAG, "Frame %u: %dx%d, %u bytes, decode+draw %u ms, %u dropped", (unsigned) n, jpeg.getWidth(), jpeg.getHeight(), (unsigned) len, (unsigned) (millis() - t0), (unsigned) this->dropped_);
+  return true;
+}
+
+// JPEGDEC file callbacks for decoding straight from the socket. JPEGDEC only reads forward (seeking forward past large header segments).
+int32_t MjpegTft::jpeg_read_cb_(JPEGFILE *file, uint8_t *buf, int32_t len) {
+  auto *self = static_cast<MjpegTft *>(file->fHandle);
+  int32_t n = std::min(len, file->iSize - file->iPos);
+  if (n <= 0 || !self->read_exact_(buf, n))
+    return 0;
+  file->iPos += n;
+  return n;
+}
+
+int32_t MjpegTft::jpeg_seek_cb_(JPEGFILE *file, int32_t pos) {
+  auto *self = static_cast<MjpegTft *>(file->fHandle);
+  if (pos < file->iPos || pos > file->iSize || !self->skip_bytes_(pos - file->iPos))
+    return -1;
+  file->iPos = pos;
+  return pos;
 }
 
 int MjpegTft::jpeg_draw_cb_(JPEGDRAW *draw) {
@@ -325,48 +431,43 @@ int MjpegTft::jpeg_draw_cb_(JPEGDRAW *draw) {
 // ILI9488 over SPI (18 bit colour, the only mode the ILI9488 supports on SPI)
 // ---------------------------------------------------------------------------
 
+// Adds our own device to the host of the ESPHome spi: bus, for queued DMA transfers. CS is driven by hand (like ESPHome does), so the pin can be shared with another display component.
 bool MjpegTft::init_spi_() {
-  spi_bus_config_t bus{};
-  bus.mosi_io_num = this->mosi_pin_;
-  bus.miso_io_num = -1;
-  bus.sclk_io_num = this->clk_pin_;
-  bus.quadwp_io_num = -1;
-  bus.quadhd_io_num = -1;
-  bus.max_transfer_sz = DMA_PIXELS * 3;
-  esp_err_t err = spi_bus_initialize(SPI_HOST_ID, &bus, SPI_DMA_CH_AUTO);
-  if (err != ESP_OK) {
-    ESP_LOGE(TAG, "spi_bus_initialize failed: %s", esp_err_to_name(err));
-    return false;
-  }
-
   spi_device_interface_config_t dev{};
-  dev.clock_speed_hz = this->spi_frequency_;
+  dev.clock_speed_hz = (int) this->data_rate_;
   dev.mode = 0;
-  dev.spics_io_num = this->cs_pin_;
+  dev.spics_io_num = -1;
   dev.queue_size = 2;
   dev.flags = SPI_DEVICE_HALFDUPLEX | SPI_DEVICE_NO_DUMMY;
-  err = spi_bus_add_device(SPI_HOST_ID, &dev, &this->spi_);
+  esp_err_t err = spi_bus_add_device(this->parent_->get_interface(), &dev, &this->spi_);
   if (err != ESP_OK) {
-    ESP_LOGE(TAG, "spi_bus_add_device failed: %s", esp_err_to_name(err));
+    ESP_LOGE(TAG, "spi_bus_add_device failed: %s (the spi: bus must use a hardware interface)", esp_err_to_name(err));
     return false;
-  }
-
-  gpio_reset_pin((gpio_num_t) this->dc_pin_);
-  gpio_set_direction((gpio_num_t) this->dc_pin_, GPIO_MODE_OUTPUT);
-  if (this->rst_pin_ >= 0) {
-    gpio_reset_pin((gpio_num_t) this->rst_pin_);
-    gpio_set_direction((gpio_num_t) this->rst_pin_, GPIO_MODE_OUTPUT);
   }
   return true;
 }
 
-void MjpegTft::init_display_() {
-  if (this->rst_pin_ >= 0) {
-    gpio_set_level((gpio_num_t) this->rst_pin_, 1);
+// Locks the SPI bus for this device; transfers of other devices on the bus wait until end_draw_().
+void MjpegTft::begin_draw_() {
+  spi_device_acquire_bus(this->spi_, portMAX_DELAY);
+  this->cs_->digital_write(false);
+}
+
+void MjpegTft::end_draw_() {
+  this->wait_dma_();
+  this->cs_->digital_write(true);
+  spi_device_release_bus(this->spi_);
+}
+
+void MjpegTft::set_dc_(bool data) { this->dc_pin_->digital_write(data); }
+
+void MjpegTft::reset_display_() {
+  if (this->reset_pin_ != nullptr) {
+    this->reset_pin_->digital_write(true);
     delay(5);
-    gpio_set_level((gpio_num_t) this->rst_pin_, 0);
+    this->reset_pin_->digital_write(false);
     delay(20);
-    gpio_set_level((gpio_num_t) this->rst_pin_, 1);
+    this->reset_pin_->digital_write(true);
     delay(150);
   } else {
     this->write_command_(CMD_SWRESET);
@@ -384,30 +485,6 @@ void MjpegTft::init_display_() {
   this->write_command_(0xC1, PWCTRL2, sizeof(PWCTRL2));
   static const uint8_t VMCTRL[] = {0x00, 0x12, 0x80};
   this->write_command_(0xC5, VMCTRL, sizeof(VMCTRL));
-
-  uint8_t madctl;
-  switch (this->rotation_) {
-    case 90:
-      madctl = MADCTL_MV;
-      break;
-    case 180:
-      madctl = MADCTL_MY;
-      break;
-    case 270:
-      madctl = MADCTL_MX | MADCTL_MY | MADCTL_MV;
-      break;
-    default:
-      madctl = MADCTL_MX;
-      break;
-  }
-  if (this->bgr_)
-    madctl |= MADCTL_BGR;
-  this->width_ = (this->rotation_ == 90 || this->rotation_ == 270) ? 480 : 320;
-  this->height_ = (this->rotation_ == 90 || this->rotation_ == 270) ? 320 : 480;
-  this->write_command_(CMD_MADCTL, &madctl, 1);
-
-  static const uint8_t COLMOD[] = {0x66};  // 18 bit/pixel
-  this->write_command_(CMD_COLMOD, COLMOD, sizeof(COLMOD));
   static const uint8_t IFMODE[] = {0x00};
   this->write_command_(0xB0, IFMODE, sizeof(IFMODE));
   static const uint8_t FRMCTR1[] = {0xA0};  // 60 Hz
@@ -427,6 +504,34 @@ void MjpegTft::init_display_() {
   delay(25);
 }
 
+// Orientation and pixel format, set on every start. When another display component owns the panel, its orientation (MADCTL) is kept, so our picture comes out the same way up as its content; only the pixel format is (re)set.
+void MjpegTft::configure_display_() {
+  uint8_t madctl;
+  switch (this->rotation_) {
+    case 90:
+      madctl = MADCTL_MV;
+      break;
+    case 180:
+      madctl = MADCTL_MY;
+      break;
+    case 270:
+      madctl = MADCTL_MX | MADCTL_MY | MADCTL_MV;
+      break;
+    default:
+      madctl = MADCTL_MX;
+      break;
+  }
+  if (this->bgr_)
+    madctl |= MADCTL_BGR;
+  this->width_ = (this->rotation_ == 90 || this->rotation_ == 270) ? 480 : 320;
+  this->height_ = (this->rotation_ == 90 || this->rotation_ == 270) ? 320 : 480;
+  if (this->init_display_)
+    this->write_command_(CMD_MADCTL, &madctl, 1);
+
+  static const uint8_t COLMOD[] = {0x66};  // 18 bit/pixel
+  this->write_command_(CMD_COLMOD, COLMOD, sizeof(COLMOD));
+}
+
 void MjpegTft::wait_dma_() {
   while (this->dma_in_flight_ > 0) {
     spi_transaction_t *done;
@@ -441,9 +546,9 @@ void MjpegTft::write_command_(uint8_t cmd, const uint8_t *data, size_t len) {
   t.flags = SPI_TRANS_USE_TXDATA;
   t.length = 8;
   t.tx_data[0] = cmd;
-  gpio_set_level((gpio_num_t) this->dc_pin_, 0);
+  this->set_dc_(false);
   spi_device_polling_transmit(this->spi_, &t);
-  gpio_set_level((gpio_num_t) this->dc_pin_, 1);
+  this->set_dc_(true);
   if (len == 0)
     return;
   spi_transaction_t d{};
@@ -465,22 +570,31 @@ void MjpegTft::set_window_(int x0, int y0, int x1, int y1) {
   this->write_command_(CMD_RAMWR);  // leaves DC high for the pixel data
 }
 
-// Sends a w*h block of RGB565 pixels as RGB666. The conversion into one DMA buffer runs while the other buffer is still being transmitted.
+// Sends a w*h block of RGB565 pixels as RGB666: one address window for the whole block, then the pixels in DMA chunks. The conversion into one buffer runs while the other buffer is still being transmitted.
 void MjpegTft::push_block_(int x, int y, int w, int h, const uint16_t *pixels, int stride) {
+  this->set_window_(x, y, x + w - 1, y + h - 1);  // waits for pending DMA, leaves DC high for the pixel data
   int rows_per_chunk = std::max<int>(1, DMA_PIXELS / w);
   for (int row = 0; row < h; row += rows_per_chunk) {
     int rh = std::min(rows_per_chunk, h - row);
+    if (this->dma_in_flight_ >= 2) {
+      // Transactions finish in order: the oldest one used the buffer we are about to fill.
+      spi_transaction_t *done;
+      spi_device_get_trans_result(this->spi_, &done, portMAX_DELAY);
+      this->dma_in_flight_--;
+    }
     uint8_t *dst = this->dma_buf_[this->dma_cur_];
+    // Panel set to BGR by another display component (we leave its MADCTL alone): send blue first.
+    bool swap = this->bgr_ && !this->init_display_;
     for (int r = 0; r < rh; r++) {
       const uint16_t *src = pixels + (row + r) * stride;
       for (int c = 0; c < w; c++) {
         uint16_t p = src[c];
-        *dst++ = (p >> 8) & 0xF8;
-        *dst++ = (p >> 3) & 0xFC;
-        *dst++ = (p << 3) & 0xF8;
+        uint8_t red = (p >> 8) & 0xF8, green = (p >> 3) & 0xFC, blue = (p << 3) & 0xF8;
+        *dst++ = swap ? blue : red;
+        *dst++ = green;
+        *dst++ = swap ? red : blue;
       }
     }
-    this->set_window_(x, y + row, x + w - 1, y + row + rh - 1);  // waits for the previous chunk
     spi_transaction_t &t = this->dma_trans_[this->dma_cur_];
     t = {};
     t.length = (size_t) w * rh * 3 * 8;
@@ -559,7 +673,7 @@ bool MjpegTft::connect_() {
     return false;
   }
   struct timeval tv {};
-  tv.tv_sec = 3;  // also how long a hanging source keeps the last picture before the fallback takes over
+  tv.tv_sec = 3;  // until the first picture: how long a hanging source keeps the screen waiting before the fallback takes over
   lwip_setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   lwip_setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
   int one = 1;

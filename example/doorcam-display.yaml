@@ -1,4 +1,4 @@
-# Doorbell display: shows the camera stream on an ILI9488 (480x320) for 60 s after a ring/motion event.
+# Doorbell display (ILI9488, 480x320): an LVGL dashboard, and the camera for 60 s after the doorbell rings.
 substitutions:
   name: doorcam-display
   friendly_name: Doorcam Display
@@ -40,7 +40,17 @@ wifi:
   password: !secret wifi_password
   power_save_mode: none # power saving causes stalls with a continuous stream
 
-# Triggers: RING, MOTION or DISPLAY_ON published on the MQTT topic.
+time:
+  - platform: homeassistant
+    id: ha_time
+    on_time_sync:
+      - script.execute: update_clock
+    on_time:
+      - seconds: 0
+        then:
+          - script.execute: update_clock
+
+# Trigger: RING published on the MQTT topic.
 mqtt:
   broker: mqtt.local
   username: !secret mqtt_username
@@ -52,7 +62,7 @@ mqtt:
       then:
         - if:
             condition:
-              lambda: 'return x == "RING" || x == "MOTION" || x == "DISPLAY_ON";'
+              lambda: 'return x == "RING";'
             then:
               - logger.log:
                   format: "MQTT trigger: %s"
@@ -60,28 +70,80 @@ mqtt:
               - script.execute: show_doorcam
 
 external_components:
-  - source: github://pfisterer/esphome-mjpeg-tft@v1.1.0
+  - source: github://pfisterer/esphome-mjpeg-tft@v2.0.0
     components: [mjpeg_tft]
 
 mjpeg_tft:
   id: doorcam
   # Hikvision sub-stream set to MJPEG 640x360, 4 fps; the top right part (with the clock overlay) stays visible.
+  # If the camera's MJPEG encoder hangs, single JPEG images are shown and RTSP is retried every 30 s.
   url: rtsp://camera.local:554/Streaming/Channels/102
+  fallback_url: http://camera.local/ISAPI/Streaming/channels/101/picture?videoResolutionWidth=1280&videoResolutionHeight=720
+  fallback_scale: 2
   username: !secret camera_username
   password: !secret camera_password
-  mosi_pin: GPIO23
-  clk_pin: GPIO18
-  cs_pin: GPIO15
-  dc_pin: GPIO2
-  reset_pin: GPIO4
-  spi_frequency: 40MHz
+  # Shares the SPI bus and the panel with the mipi_spi display, which initializes it; LVGL is paused while the camera is shown.
+  cs_pin:
+    number: GPIO15
+    allow_other_uses: true
+  dc_pin:
+    number: GPIO2
+    allow_other_uses: true
+  init_display: false
+  color_order: bgr # same as the mipi_spi display
+  data_rate: 40MHz
   rotation: 90
   scale: 1
   crop_x: right # keep the clock overlay (top right) visible
   crop_y: top
-  max_frame_size: 49152
+  max_frame_size: 49152 # RTSP frames are ~25-40 KB; single images are decoded straight from the socket. Only allocated while the camera is shown.
   fps:
     name: Frame rate
+
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO23
+  interface: hardware
+
+display:
+  - platform: mipi_spi
+    id: tft
+    model: ILI9488_A
+    cs_pin:
+      number: GPIO15
+      allow_other_uses: true
+    dc_pin:
+      number: GPIO2
+      allow_other_uses: true
+    reset_pin: GPIO4
+    data_rate: 40MHz
+    dimensions:
+      width: 480
+      height: 320
+    transform: # landscape; LVGL needs the rotation done in hardware instead of rotation:
+      swap_xy: true
+      mirror_x: false
+      mirror_y: false
+    auto_clear_enabled: false
+    update_interval: never
+
+# Dashboard: clock and date.
+lvgl:
+  displays: tft
+  buffer_size: 10%
+  widgets:
+    - label:
+        id: clock_label
+        align: CENTER
+        y: -20
+        text: "--:--"
+        text_font: montserrat_48
+    - label:
+        id: date_label
+        align: CENTER
+        y: 30
+        text: ""
+        text_font: montserrat_24
 
 output:
   - platform: gpio
@@ -93,18 +155,30 @@ light:
     id: backlight
     name: Backlight
     output: backlight_output
-    restore_mode: ALWAYS_OFF
+    restore_mode: ALWAYS_ON
 
 script:
   - id: show_doorcam
     mode: restart # a new trigger extends the display time
     then:
+      - lvgl.pause:
       - mjpeg_tft.start: doorcam
-      - delay: 500ms # wait for the first frame before the backlight goes on
       - light.turn_on: backlight
       - delay: ${show_seconds}
-      - light.turn_off: backlight
-      - mjpeg_tft.stop: doorcam
+      - script.execute: show_dashboard
+  - id: show_dashboard
+    then:
+      - mjpeg_tft.stop: doorcam # returns once no camera pixel is drawn any more
+      - lvgl.resume:
+      - lvgl.widget.redraw:
+  - id: update_clock
+    then:
+      - lvgl.label.update:
+          id: clock_label
+          text: !lambda return id(ha_time).now().strftime("%H:%M");
+      - lvgl.label.update:
+          id: date_label
+          text: !lambda return id(ha_time).now().strftime("%d.%m.%Y");
 
 button:
   - platform: template
@@ -117,8 +191,7 @@ button:
     icon: mdi:monitor-off
     on_press:
       - script.stop: show_doorcam
-      - light.turn_off: backlight
-      - mjpeg_tft.stop: doorcam
+      - script.execute: show_dashboard
   - platform: restart
     name: Restart
 

@@ -6,18 +6,22 @@
 #include "esphome/core/automation.h"
 #include "esphome/core/component.h"
 #include "esphome/components/sensor/sensor.h"
+#include "esphome/components/spi/spi.h"
 
 #include <driver/spi_master.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <freertos/semphr.h>
 
 struct jpeg_draw_tag;
+struct jpeg_file_tag;
 class JPEGDEC;
 
 namespace esphome::mjpeg_tft {
 
-// Streams an MJPEG feed (HTTP multipart/x-mixed-replace, single JPEG images polled over HTTP, or RTSP with RTP/JPEG payload per RFC 2435) and decodes each frame block by block straight onto an ILI9488 SPI display. No framebuffer: the only large buffer is one compressed JPEG frame. Network, decoding and SPI run in a dedicated FreeRTOS task so the ESPHome main loop never blocks; SPI DMA transfers overlap with decoding.
-class MjpegTft : public PollingComponent {
+// Streams an MJPEG feed (HTTP multipart/x-mixed-replace, single JPEG images polled over HTTP, or RTSP with RTP/JPEG payload per RFC 2435) and decodes each frame block by block straight onto an ILI9488 SPI display. No framebuffer: the only large buffer is one compressed JPEG frame, allocated only while streaming. Network, decoding and SPI run in a dedicated FreeRTOS task so the ESPHome main loop never blocks; SPI DMA transfers overlap with decoding. The display hangs on an ESPHome spi: bus and can be shared with an ESPHome display (e.g. for LVGL) that is paused while the camera is shown.
+class MjpegTft : public PollingComponent,
+                 public spi::SPIDevice<spi::BIT_ORDER_MSB_FIRST, spi::CLOCK_POLARITY_LOW, spi::CLOCK_PHASE_LEADING, spi::DATA_RATE_40MHZ> {
  public:
   void set_url(const std::string &url) { this->url_ = url; }
   // Shown while the primary source delivers no pictures (e.g. a camera's MJPEG encoder hangs); the primary source is retried periodically.
@@ -27,14 +31,10 @@ class MjpegTft : public PollingComponent {
   }
   void set_credentials(const std::string &user, const std::string &pass);
   void set_bearer_token(const std::string &token) { this->auth_header_ = "Authorization: Bearer " + token + "\r\n"; }
-  void set_pins(int mosi, int clk, int cs, int dc, int rst) {
-    this->mosi_pin_ = mosi;
-    this->clk_pin_ = clk;
-    this->cs_pin_ = cs;
-    this->dc_pin_ = dc;
-    this->rst_pin_ = rst;
-  }
-  void set_spi_frequency(int hz) { this->spi_frequency_ = hz; }
+  void set_dc_pin(GPIOPin *pin) { this->dc_pin_ = pin; }
+  void set_reset_pin(GPIOPin *pin) { this->reset_pin_ = pin; }
+  // false when another display component initializes and owns the panel: then the panel is neither reset nor cleared, only pixel format and orientation are set on each start.
+  void set_init_display(bool init) { this->init_display_ = init; }
   void set_rotation(int degrees) { this->rotation_ = degrees; }
   void set_scale(int scale) {
     this->scale_ = scale;
@@ -54,7 +54,7 @@ class MjpegTft : public PollingComponent {
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 
-  // Thread-safe; may be called from automations at any time.
+  // Thread-safe; may be called from automations at any time. stop() returns once no more pixels are drawn, so another display component can take over right after it.
   void start();
   void stop();
   bool is_running() const { return this->wanted_.load(); }
@@ -62,13 +62,22 @@ class MjpegTft : public PollingComponent {
  protected:
   // --- display ---
   bool init_spi_();
-  void init_display_();
+  void reset_display_();
+  void configure_display_();
+  bool allocate_();
+  void release_();
+  void begin_draw_();
+  void end_draw_();
+  void set_dc_(bool data);
   void write_command_(uint8_t cmd, const uint8_t *data = nullptr, size_t len = 0);
   void set_window_(int x0, int y0, int x1, int y1);
   void push_block_(int x, int y, int w, int h, const uint16_t *pixels, int stride);
   void fill_screen_(uint16_t color);
   void wait_dma_();
   static int jpeg_draw_cb_(jpeg_draw_tag *draw);
+  static int32_t jpeg_read_cb_(jpeg_file_tag *file, uint8_t *buf, int32_t len);
+  static int32_t jpeg_seek_cb_(jpeg_file_tag *file, int32_t pos);
+  static void jpeg_close_cb_(void *handle) {}
 
   // --- network ---
   bool parse_url_(const std::string &url);
@@ -95,7 +104,9 @@ class MjpegTft : public PollingComponent {
   // --- task ---
   static void task_entry_(void *arg);
   void task_loop_();
-  void show_frame_(const uint8_t *data, size_t len);
+  bool draw_(const uint8_t *data, size_t len);
+  // data == nullptr: decode len bytes straight from the socket
+  bool show_frame_(const uint8_t *data, size_t len);
 
   std::string url_;
   std::string fallback_url_;
@@ -130,8 +141,9 @@ class MjpegTft : public PollingComponent {
   uint32_t dropped_{0};
   uint32_t rx_bytes_{0};
 
-  int mosi_pin_{-1}, clk_pin_{-1}, cs_pin_{-1}, dc_pin_{-1}, rst_pin_{-1};
-  int spi_frequency_{40000000};
+  GPIOPin *dc_pin_{nullptr};
+  GPIOPin *reset_pin_{nullptr};
+  bool init_display_{true};
   int rotation_{90};
   int scale_{1};
   int crop_x_{1}, crop_y_{1};
@@ -141,7 +153,7 @@ class MjpegTft : public PollingComponent {
   sensor::Sensor *fps_sensor_{nullptr};
 
   spi_device_handle_t spi_{nullptr};
-  static constexpr size_t DMA_PIXELS = 4096;
+  static constexpr size_t DMA_PIXELS = 1364;  // 4092 bytes: the maximum transfer size of ESPHome's SPI bus
   uint8_t *dma_buf_[2]{nullptr, nullptr};
   spi_transaction_t dma_trans_[2]{};
   int dma_cur_{0};
@@ -160,6 +172,8 @@ class MjpegTft : public PollingComponent {
   int off_x_{0}, off_y_{0};
 
   TaskHandle_t task_{nullptr};
+  SemaphoreHandle_t draw_lock_{nullptr};  // held while drawing; stop() takes it so no pixel is drawn after it returns
+  bool allocated_{false};
   std::atomic<bool> wanted_{false};
   std::atomic<uint32_t> frames_{0};
   std::atomic<uint32_t> errors_{0};
