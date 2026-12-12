@@ -16,7 +16,7 @@ class JPEGDEC;
 
 namespace esphome::mjpeg_tft {
 
-// Streams an MJPEG feed (HTTP multipart/x-mixed-replace) and decodes each frame block by block straight onto an ILI9488 SPI display. No framebuffer: the only large buffer is one compressed JPEG frame. Network, decoding and SPI run in a dedicated FreeRTOS task so the ESPHome main loop never blocks; SPI DMA transfers overlap with decoding.
+// Streams an MJPEG feed (HTTP multipart/x-mixed-replace, single JPEG images polled over HTTP, or RTSP with RTP/JPEG payload per RFC 2435) and decodes each frame block by block straight onto an ILI9488 SPI display. No framebuffer: the only large buffer is one compressed JPEG frame. Network, decoding and SPI run in a dedicated FreeRTOS task so the ESPHome main loop never blocks; SPI DMA transfers overlap with decoding.
 class MjpegTft : public PollingComponent {
  public:
   void set_url(const std::string &url) { this->url_ = url; }
@@ -32,6 +32,12 @@ class MjpegTft : public PollingComponent {
   void set_spi_frequency(int hz) { this->spi_frequency_ = hz; }
   void set_rotation(int degrees) { this->rotation_ = degrees; }
   void set_scale(int scale) { this->scale_ = scale; }
+  // 0 = left/top, 1 = center, 2 = right/bottom: which part of a picture larger than the screen stays visible
+  void set_crop(int x, int y) {
+    this->crop_x_ = x;
+    this->crop_y_ = y;
+  }
+  void set_bgr(bool bgr) { this->bgr_ = bgr; }
   void set_max_frame_size(size_t size) { this->max_frame_size_ = size; }
   void set_fps_sensor(sensor::Sensor *sensor) { this->fps_sensor_ = sensor; }
 
@@ -68,21 +74,52 @@ class MjpegTft : public PollingComponent {
   int read_frame_();
   int read_single_();
 
+  // --- RTSP (RTP/JPEG over interleaved TCP) ---
+  bool rtsp_connect_();
+  int rtsp_request_(const char *method, const std::string &uri, const std::string &extra, std::string *body);
+  std::string rtsp_auth_(const char *method, const std::string &uri);
+  int read_rtsp_frame_();
+  bool skip_rtsp_message_();
+  size_t build_jpeg_header_(uint8_t *out);
+
   // --- task ---
   static void task_entry_(void *arg);
   void task_loop_();
-  void show_frame_(size_t len);
+  void show_frame_(const uint8_t *data, size_t len);
 
   std::string url_;
   std::string auth_header_;
   std::string host_;
   std::string path_;
   uint16_t port_{80};
+  bool rtsp_{false};
+  std::string user_, pass_;
+
+  // RTSP session state
+  std::string rtsp_uri_;  // request URI without credentials
+  std::string rtsp_session_;
+  std::string rtsp_content_base_;
+  std::string digest_realm_, digest_nonce_;
+  uint32_t rtsp_cseq_{0};
+  uint32_t last_keepalive_ms_{0};
+  // RTP/JPEG frame assembly; scan data is written at frame_buf_ + JPEG_HDR_RESERVE
+  static constexpr size_t JPEG_HDR_RESERVE = 1024;
+  bool rtp_frame_ok_{false};
+  uint32_t rtp_expected_off_{0};
+  uint8_t rtp_type_{0}, rtp_q_{0};
+  uint16_t rtp_width_{0}, rtp_height_{0}, rtp_dri_{0};
+  uint8_t rtp_qtables_[128]{};
+  bool rtp_qtables_valid_{false};
+  const uint8_t *frame_ptr_{nullptr};
+  uint32_t dropped_{0};
+  uint32_t rx_bytes_{0};
 
   int mosi_pin_{-1}, clk_pin_{-1}, cs_pin_{-1}, dc_pin_{-1}, rst_pin_{-1};
   int spi_frequency_{40000000};
   int rotation_{90};
   int scale_{1};
+  int crop_x_{1}, crop_y_{1};
+  bool bgr_{false};
   int width_{480}, height_{320};
   size_t max_frame_size_{65536};
   sensor::Sensor *fps_sensor_{nullptr};

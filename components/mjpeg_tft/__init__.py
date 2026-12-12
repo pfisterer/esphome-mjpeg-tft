@@ -27,6 +27,9 @@ CONF_SCALE = "scale"
 CONF_MAX_FRAME_SIZE = "max_frame_size"
 CONF_FPS = "fps"
 CONF_BEARER_TOKEN = "bearer_token"
+CONF_CROP_X = "crop_x"
+CONF_CROP_Y = "crop_y"
+CONF_COLOR_ORDER = "color_order"
 
 mjpeg_tft_ns = cg.esphome_ns.namespace("mjpeg_tft")
 MjpegTft = mjpeg_tft_ns.class_("MjpegTft", cg.PollingComponent)
@@ -49,6 +52,9 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_SPI_FREQUENCY, default="40MHz"): cv.All(cv.frequency, cv.int_range(min=1_000_000, max=80_000_000)),
             cv.Optional(CONF_ROTATION, default=90): cv.one_of(0, 90, 180, 270, int=True),
             cv.Optional(CONF_SCALE, default=1): cv.one_of(1, 2, 4, 8, int=True),
+            cv.Optional(CONF_CROP_X, default="center"): cv.one_of("left", "center", "right", lower=True),
+            cv.Optional(CONF_CROP_Y, default="center"): cv.one_of("top", "center", "bottom", lower=True),
+            cv.Optional(CONF_COLOR_ORDER, default="rgb"): cv.one_of("rgb", "bgr", lower=True),
             cv.Optional(CONF_MAX_FRAME_SIZE, default=65536): cv.int_range(min=8192, max=180000),
             cv.Optional(CONF_FPS): sensor.sensor_schema(
                 unit_of_measurement="fps",
@@ -75,6 +81,9 @@ async def to_code(config):
     cg.add(var.set_spi_frequency(int(config[CONF_SPI_FREQUENCY])))
     cg.add(var.set_rotation(config[CONF_ROTATION]))
     cg.add(var.set_scale(config[CONF_SCALE]))
+    align = {"left": 0, "top": 0, "center": 1, "right": 2, "bottom": 2}
+    cg.add(var.set_crop(align[config[CONF_CROP_X]], align[config[CONF_CROP_Y]]))
+    cg.add(var.set_bgr(config[CONF_COLOR_ORDER] == "bgr"))
     cg.add(var.set_max_frame_size(config[CONF_MAX_FRAME_SIZE]))
     if CONF_FPS in config:
         sens = await sensor.new_sensor(config[CONF_FPS])

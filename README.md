@@ -1,6 +1,12 @@
 # esphome-mjpeg-tft
 
-ESPHome external component that streams an MJPEG camera feed (HTTP `multipart/x-mixed-replace`, e.g. from motion/MotionPlus) directly onto an ILI9488 SPI display. URLs that return single JPEG images (e.g. Hikvision `/ISAPI/Streaming/channels/102/picture`, Home Assistant `/api/camera_proxy/...`) are polled as fast as the camera answers.
+ESPHome external component that shows a camera feed directly on an ILI9488 SPI display. Supported sources:
+
+- `rtsp://` streams with MJPEG video (RTP/JPEG, RFC 2435), e.g. a Hikvision sub-stream set to MJPEG: `rtsp://camera/Streaming/Channels/102`. RTP is received interleaved over the RTSP TCP connection; basic and digest authentication are supported.
+- HTTP MJPEG streams (`multipart/x-mixed-replace`), e.g. motion/MotionPlus.
+- HTTP URLs returning single JPEG images (e.g. Hikvision `/ISAPI/Streaming/channels/102/picture`, Home Assistant `/api/camera_proxy/...`), polled as fast as the camera answers.
+
+H.264/H.265 streams are not supported; the ESP32 cannot decode them.
 
 Frames are decoded block by block with [JPEGDEC](https://github.com/bitbank2/JPEGDEC) and sent to the display via SPI DMA while the next block is decoded. There is no framebuffer, so a plain ESP32 without PSRAM is enough. Network, decoding and drawing run in their own FreeRTOS task and never block the ESPHome main loop.
 
@@ -25,6 +31,9 @@ mjpeg_tft:
   spi_frequency: 40MHz       # default 40MHz
   rotation: 90               # 0, 90, 180, 270
   scale: 1                   # 1, 2, 4, 8 (JPEG is downscaled by this factor)
+  crop_x: center             # left, center, right: visible part of a picture wider than the screen
+  crop_y: center             # top, center, bottom
+  color_order: rgb           # bgr if red and blue are swapped
   max_frame_size: 65536      # bytes of one compressed frame
   fps:
     name: Camera FPS         # optional sensor
@@ -42,7 +51,25 @@ The picture is centred on the screen and cropped if it is larger. The stream is 
 
 ## Notes
 
-- Only plain `http://` is supported. The component requests HTTP/1.0 so the server does not use chunked transfer encoding.
+- Only plain `http://` and `rtsp://` are supported (no TLS). HTTP requests use HTTP/1.0 so the server does not use chunked transfer encoding.
+- Decoding and drawing a 640x360 frame takes about 160 ms on an ESP32, so about 5 fps is the ceiling. Limit the camera to what the ESP32 can show (e.g. 4 fps).
+- For RTSP the TCP receive window must hold a whole frame while the previous one is decoded, otherwise the camera drops frames. With ~40 KB frames this works well:
+
+  ```yaml
+  esp32:
+    framework:
+      type: esp-idf
+      sdkconfig_options:
+        CONFIG_LWIP_TCP_WND_DEFAULT: "49152"
+        CONFIG_LWIP_TCP_RECVMBOX_SIZE: "48"
+        CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM: "64"
+        CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM: "16"
+        CONFIG_ESP_WIFI_RX_BA_WIN: "16"
+  wifi:
+    power_save_mode: none
+  ```
+
+  and keep `max_frame_size` small (e.g. `49152`) to leave RAM for it.
 - The frame rate is often limited by the camera: motion defaults to `stream_maxrate 1`.
 - Tested with ESP32 (ESP-IDF framework) and ILI9488 (18 bit colour over SPI).
 
