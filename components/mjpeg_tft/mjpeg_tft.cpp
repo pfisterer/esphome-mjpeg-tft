@@ -116,7 +116,7 @@ void MjpegTft::dump_config() {
                 "  Display: %dx%d, rotation %d, scale 1/%d\n"
                 "  SPI: %d Hz, MOSI=%d CLK=%d CS=%d DC=%d RST=%d\n"
                 "  Max frame size: %u bytes",
-                this->host_.c_str(), this->port_, this->path_.c_str(), this->auth_header_.empty() ? "" : " (basic auth)", this->width_, this->height_, this->rotation_, this->scale_, this->spi_frequency_, this->mosi_pin_, this->clk_pin_, this->cs_pin_, this->dc_pin_, this->rst_pin_, (unsigned) this->max_frame_size_);
+                this->host_.c_str(), this->port_, this->path_.c_str(), this->auth_header_.empty() ? "" : " (with authorization)", this->width_, this->height_, this->rotation_, this->scale_, this->spi_frequency_, this->mosi_pin_, this->clk_pin_, this->cs_pin_, this->dc_pin_, this->rst_pin_, (unsigned) this->max_frame_size_);
   LOG_UPDATE_INTERVAL(this);
   LOG_SENSOR("  ", "FPS", this->fps_sensor_);
 }
@@ -145,6 +145,7 @@ void MjpegTft::stop() {
     return;
   if (this->wanted_.exchange(false))
     ESP_LOGD(TAG, "Stop streaming");
+  this->logged_connect_ = false;
   xTaskNotifyGive(this->task_);
 }
 
@@ -155,11 +156,13 @@ void MjpegTft::stop() {
 void MjpegTft::task_entry_(void *arg) { static_cast<MjpegTft *>(arg)->task_loop_(); }
 
 void MjpegTft::task_loop_() {
+  bool dirty = false;  // something was drawn since the last clear
   for (;;) {
     if (!this->wanted_.load()) {
-      if (this->sock_ >= 0) {
-        this->disconnect_();
+      this->disconnect_();
+      if (dirty) {
         this->fill_screen_(0x0000);  // so the next start never flashes a stale picture
+        dirty = false;
       }
       ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
       continue;
@@ -171,15 +174,29 @@ void MjpegTft::task_loop_() {
       continue;
     }
 
-    int len = this->read_frame_();
-    if (len < 0) {
-      ESP_LOGW(TAG, "Stream interrupted, reconnecting");
-      this->errors_++;
+    int len;
+    if (this->single_image_) {
+      // The URL serves one JPEG per request: fetch it, close, and request the next one.
+      len = this->read_single_();
       this->disconnect_();
-      continue;
+      if (len < 0) {
+        this->errors_++;
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+        continue;
+      }
+    } else {
+      len = this->read_frame_();
+      if (len < 0) {
+        ESP_LOGW(TAG, "Stream interrupted, reconnecting");
+        this->errors_++;
+        this->disconnect_();
+        continue;
+      }
     }
-    if (len > 0 && this->wanted_.load())
+    if (len > 0 && this->wanted_.load()) {
       this->show_frame_(len);
+      dirty = true;
+    }
   }
 }
 
@@ -509,13 +526,30 @@ bool MjpegTft::connect_() {
     this->disconnect_();
     return false;
   }
-  do {
+  this->single_image_ = false;
+  this->content_length_ = -1;
+  for (;;) {
     if (!this->read_line_(line, sizeof(line))) {
       this->disconnect_();
       return false;
     }
-  } while (line[0] != '\0');
-  ESP_LOGI(TAG, "Connected to stream http://%s:%u%s", this->host_.c_str(), this->port_, this->path_.c_str());
+    if (line[0] == '\0')
+      break;
+    if (strncasecmp(line, "Content-Type:", 13) == 0) {
+      const char *v = line + 13;
+      while (*v == ' ')
+        v++;
+      this->single_image_ = strncasecmp(v, "image/", 6) == 0;
+    } else if (strncasecmp(line, "Content-Length:", 15) == 0) {
+      this->content_length_ = strtol(line + 15, nullptr, 10);
+    }
+  }
+  if (!this->single_image_ && !this->logged_connect_) {
+    ESP_LOGI(TAG, "Connected to MJPEG stream http://%s:%u%s", this->host_.c_str(), this->port_, this->path_.c_str());
+  } else if (this->single_image_ && !this->logged_connect_) {
+    ESP_LOGI(TAG, "http://%s:%u%s serves single images, polling", this->host_.c_str(), this->port_, this->path_.c_str());
+  }
+  this->logged_connect_ = true;
   return true;
 }
 
@@ -593,6 +627,32 @@ bool MjpegTft::skip_bytes_(size_t len) {
     len -= n;
   }
   return true;
+}
+
+// Reads a single-image response body into frame_buf_. Returns its length, 0 if it was too large, -1 on error.
+int MjpegTft::read_single_() {
+  if (this->content_length_ >= 0) {
+    if ((size_t) this->content_length_ > this->max_frame_size_) {
+      ESP_LOGW(TAG, "Image of %ld bytes exceeds max_frame_size (%u)", this->content_length_, (unsigned) this->max_frame_size_);
+      return 0;
+    }
+    return this->read_exact_(this->frame_buf_, this->content_length_) ? (int) this->content_length_ : -1;
+  }
+  // No Content-Length: the body ends when the server closes the connection (HTTP/1.0).
+  size_t n = 0;
+  for (;;) {
+    if (this->rx_pos_ >= this->rx_len_ && this->fill_rx_() < 0)
+      break;
+    size_t chunk = this->rx_len_ - this->rx_pos_;
+    if (n + chunk > this->max_frame_size_) {
+      ESP_LOGW(TAG, "Image exceeds max_frame_size (%u)", (unsigned) this->max_frame_size_);
+      return 0;
+    }
+    memcpy(this->frame_buf_ + n, this->rx_buf_ + this->rx_pos_, chunk);
+    n += chunk;
+    this->rx_pos_ = this->rx_len_;
+  }
+  return n > 0 ? (int) n : -1;
 }
 
 // Reads the next multipart part into frame_buf_. Returns its length, 0 if the part was skipped, -1 on a connection error.

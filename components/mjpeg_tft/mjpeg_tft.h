@@ -21,6 +21,7 @@ class MjpegTft : public PollingComponent {
  public:
   void set_url(const std::string &url) { this->url_ = url; }
   void set_credentials(const std::string &user, const std::string &pass);
+  void set_bearer_token(const std::string &token) { this->auth_header_ = "Authorization: Bearer " + token + "\r\n"; }
   void set_pins(int mosi, int clk, int cs, int dc, int rst) {
     this->mosi_pin_ = mosi;
     this->clk_pin_ = clk;
@@ -65,6 +66,7 @@ class MjpegTft : public PollingComponent {
   bool read_exact_(uint8_t *dst, size_t len);
   bool skip_bytes_(size_t len);
   int read_frame_();
+  int read_single_();
 
   // --- task ---
   static void task_entry_(void *arg);
@@ -96,6 +98,9 @@ class MjpegTft : public PollingComponent {
   static constexpr size_t RX_SIZE = 2048;
   uint8_t *rx_buf_{nullptr};
   size_t rx_pos_{0}, rx_len_{0};
+  bool single_image_{false};
+  long content_length_{-1};
+  bool logged_connect_{false};
 
   JPEGDEC *jpeg_{nullptr};
   uint8_t *frame_buf_{nullptr};

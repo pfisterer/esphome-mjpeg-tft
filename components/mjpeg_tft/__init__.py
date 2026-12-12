@@ -26,6 +26,7 @@ CONF_SPI_FREQUENCY = "spi_frequency"
 CONF_SCALE = "scale"
 CONF_MAX_FRAME_SIZE = "max_frame_size"
 CONF_FPS = "fps"
+CONF_BEARER_TOKEN = "bearer_token"
 
 mjpeg_tft_ns = cg.esphome_ns.namespace("mjpeg_tft")
 MjpegTft = mjpeg_tft_ns.class_("MjpegTft", cg.PollingComponent)
@@ -37,8 +38,9 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.GenerateID(): cv.declare_id(MjpegTft),
             cv.Required(CONF_URL): cv.url,
-            cv.Optional(CONF_USERNAME): cv.string,
+            cv.Exclusive(CONF_USERNAME, "auth"): cv.string,
             cv.Optional(CONF_PASSWORD): cv.string,
+            cv.Exclusive(CONF_BEARER_TOKEN, "auth"): cv.string,
             cv.Required(CONF_MOSI_PIN): pins.internal_gpio_output_pin_number,
             cv.Required(CONF_CLK_PIN): pins.internal_gpio_output_pin_number,
             cv.Required(CONF_CS_PIN): pins.internal_gpio_output_pin_number,
@@ -67,6 +69,8 @@ async def to_code(config):
     cg.add(var.set_url(config[CONF_URL]))
     if CONF_USERNAME in config:
         cg.add(var.set_credentials(config[CONF_USERNAME], config.get(CONF_PASSWORD, "")))
+    if CONF_BEARER_TOKEN in config:
+        cg.add(var.set_bearer_token(config[CONF_BEARER_TOKEN]))
     cg.add(var.set_pins(config[CONF_MOSI_PIN], config[CONF_CLK_PIN], config[CONF_CS_PIN], config[CONF_DC_PIN], config.get(CONF_RESET_PIN, -1)))
     cg.add(var.set_spi_frequency(int(config[CONF_SPI_FREQUENCY])))
     cg.add(var.set_rotation(config[CONF_ROTATION]))

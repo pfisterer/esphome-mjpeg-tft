@@ -1,6 +1,6 @@
 # esphome-mjpeg-tft
 
-ESPHome external component that streams an MJPEG camera feed (HTTP `multipart/x-mixed-replace`, e.g. from motion/MotionPlus) directly onto an ILI9488 SPI display.
+ESPHome external component that streams an MJPEG camera feed (HTTP `multipart/x-mixed-replace`, e.g. from motion/MotionPlus) directly onto an ILI9488 SPI display. URLs that return single JPEG images (e.g. Hikvision `/ISAPI/Streaming/channels/102/picture`, Home Assistant `/api/camera_proxy/...`) are polled as fast as the camera answers.
 
 Frames are decoded block by block with [JPEGDEC](https://github.com/bitbank2/JPEGDEC) and sent to the display via SPI DMA while the next block is decoded. There is no framebuffer, so a plain ESP32 without PSRAM is enough. Network, decoding and drawing run in their own FreeRTOS task and never block the ESPHome main loop.
 
@@ -16,6 +16,7 @@ mjpeg_tft:
   url: http://camera.local:8080/0/mjpg/substream
   username: admin            # optional, HTTP basic auth
   password: !secret cam_password
+  # bearer_token: !secret ha_token   # alternative to username/password, e.g. for Home Assistant
   mosi_pin: GPIO23
   clk_pin: GPIO18
   cs_pin: GPIO15
