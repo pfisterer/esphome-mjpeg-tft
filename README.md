@@ -14,7 +14,7 @@ Frames are decoded block by block with [JPEGDEC](https://github.com/bitbank2/JPE
 
 ```yaml
 external_components:
-  - source: github://pfisterer/esphome-mjpeg-tft
+  - source: github://pfisterer/esphome-mjpeg-tft@v1.0.0
     components: [mjpeg_tft]
 
 mjpeg_tft:
