@@ -14,7 +14,7 @@ Frames are decoded block by block with [JPEGDEC](https://github.com/bitbank2/JPE
 
 ```yaml
 external_components:
-  - source: github://pfisterer/esphome-mjpeg-tft@v1.0.0
+  - source: github://pfisterer/esphome-mjpeg-tft@v1.1.0
     components: [mjpeg_tft]
 
 mjpeg_tft:
@@ -34,6 +34,9 @@ mjpeg_tft:
   crop_x: center             # left, center, right: visible part of a picture wider than the screen
   crop_y: center             # top, center, bottom
   color_order: rgb           # bgr if red and blue are swapped
+  # Optional: shown while `url` delivers no picture (e.g. the camera's MJPEG encoder hangs); `url` is retried every 30 s.
+  fallback_url: http://camera/ISAPI/Streaming/channels/101/picture?videoResolutionWidth=1280&videoResolutionHeight=720
+  fallback_scale: 2          # defaults to scale
   max_frame_size: 65536      # bytes of one compressed frame
   fps:
     name: Camera FPS         # optional sensor

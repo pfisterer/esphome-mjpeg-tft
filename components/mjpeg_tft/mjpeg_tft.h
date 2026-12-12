@@ -20,6 +20,11 @@ namespace esphome::mjpeg_tft {
 class MjpegTft : public PollingComponent {
  public:
   void set_url(const std::string &url) { this->url_ = url; }
+  // Shown while the primary source delivers no pictures (e.g. a camera's MJPEG encoder hangs); the primary source is retried periodically.
+  void set_fallback(const std::string &url, int scale) {
+    this->fallback_url_ = url;
+    this->fallback_scale_ = scale;
+  }
   void set_credentials(const std::string &user, const std::string &pass);
   void set_bearer_token(const std::string &token) { this->auth_header_ = "Authorization: Bearer " + token + "\r\n"; }
   void set_pins(int mosi, int clk, int cs, int dc, int rst) {
@@ -31,7 +36,10 @@ class MjpegTft : public PollingComponent {
   }
   void set_spi_frequency(int hz) { this->spi_frequency_ = hz; }
   void set_rotation(int degrees) { this->rotation_ = degrees; }
-  void set_scale(int scale) { this->scale_ = scale; }
+  void set_scale(int scale) {
+    this->scale_ = scale;
+    this->primary_scale_ = scale;
+  }
   // 0 = left/top, 1 = center, 2 = right/bottom: which part of a picture larger than the screen stays visible
   void set_crop(int x, int y) {
     this->crop_x_ = x;
@@ -63,7 +71,9 @@ class MjpegTft : public PollingComponent {
   static int jpeg_draw_cb_(jpeg_draw_tag *draw);
 
   // --- network ---
-  bool parse_url_();
+  bool parse_url_(const std::string &url);
+  void use_source_(bool fallback);
+  bool fall_back_();
   bool connect_();
   void disconnect_();
   int fill_rx_();
@@ -88,6 +98,12 @@ class MjpegTft : public PollingComponent {
   void show_frame_(const uint8_t *data, size_t len);
 
   std::string url_;
+  std::string fallback_url_;
+  int primary_scale_{1}, fallback_scale_{1};
+  bool fallback_active_{false};
+  bool shown_since_connect_{false};
+  uint32_t fallback_since_ms_{0};
+  static constexpr uint32_t FALLBACK_RETRY_MS = 30000;
   std::string auth_header_;
   std::string host_;
   std::string path_;

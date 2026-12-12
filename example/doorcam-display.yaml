@@ -60,7 +60,7 @@ mqtt:
               - script.execute: show_doorcam
 
 external_components:
-  - source: github://pfisterer/esphome-mjpeg-tft@v1.0.0
+  - source: github://pfisterer/esphome-mjpeg-tft@v1.1.0
     components: [mjpeg_tft]
 
 mjpeg_tft:

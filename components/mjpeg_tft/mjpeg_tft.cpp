@@ -78,8 +78,8 @@ void MjpegTft::set_credentials(const std::string &user, const std::string &pass)
 // ---------------------------------------------------------------------------
 
 void MjpegTft::setup() {
-  if (!this->parse_url_()) {
-    ESP_LOGE(TAG, "Unsupported URL '%s' (only http://host[:port]/path)", this->url_.c_str());
+  if (!this->parse_url_(this->url_) || (!this->fallback_url_.empty() && (!this->parse_url_(this->fallback_url_) || !this->parse_url_(this->url_)))) {
+    ESP_LOGE(TAG, "Unsupported URL (only http:// and rtsp://)");
     this->mark_failed();
     return;
   }
@@ -118,8 +118,9 @@ void MjpegTft::dump_config() {
                 "  Stream: %s://%s:%u%s%s\n"
                 "  Display: %dx%d, rotation %d, scale 1/%d\n"
                 "  SPI: %d Hz, MOSI=%d CLK=%d CS=%d DC=%d RST=%d\n"
+                "  Fallback: %s (scale 1/%d)\n"
                 "  Max frame size: %u bytes",
-                this->rtsp_ ? "rtsp" : "http", this->host_.c_str(), this->port_, this->path_.c_str(), this->auth_header_.empty() ? "" : " (with authorization)", this->width_, this->height_, this->rotation_, this->scale_, this->spi_frequency_, this->mosi_pin_, this->clk_pin_, this->cs_pin_, this->dc_pin_, this->rst_pin_, (unsigned) this->max_frame_size_);
+                this->rtsp_ ? "rtsp" : "http", this->host_.c_str(), this->port_, this->path_.c_str(), this->auth_header_.empty() ? "" : " (with authorization)", this->width_, this->height_, this->rotation_, this->scale_, this->spi_frequency_, this->mosi_pin_, this->clk_pin_, this->cs_pin_, this->dc_pin_, this->rst_pin_, this->fallback_url_.empty() ? "none" : this->fallback_url_.c_str(), this->fallback_scale_, (unsigned) this->max_frame_size_);
   LOG_UPDATE_INTERVAL(this);
   LOG_SENSOR("  ", "FPS", this->fps_sensor_);
 }
@@ -165,6 +166,8 @@ void MjpegTft::task_loop_() {
   for (;;) {
     if (!this->wanted_.load()) {
       this->disconnect_();
+      if (this->fallback_active_)
+        this->use_source_(false);
       if (dirty) {
         this->fill_screen_(0x0000);  // so the next start never flashes a stale picture
         dirty = false;
@@ -173,10 +176,20 @@ void MjpegTft::task_loop_() {
       continue;
     }
 
-    if (this->sock_ < 0 && !this->connect_()) {
-      this->errors_++;
-      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2000));  // retry later, or earlier on start/stop
-      continue;
+    if (this->fallback_active_ && millis() - this->fallback_since_ms_ > FALLBACK_RETRY_MS) {
+      this->disconnect_();
+      this->use_source_(false);
+      ESP_LOGD(TAG, "Retrying primary source");
+    }
+
+    if (this->sock_ < 0) {
+      this->shown_since_connect_ = false;
+      if (!this->connect_()) {
+        this->errors_++;
+        if (!this->fall_back_())
+          ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2000));  // retry later, or earlier on start/stop
+        continue;
+      }
     }
 
     int len;
@@ -187,6 +200,7 @@ void MjpegTft::task_loop_() {
         ESP_LOGW(TAG, "RTSP stream interrupted, reconnecting");
         this->errors_++;
         this->disconnect_();
+        this->fall_back_();
         continue;
       }
       data = this->frame_ptr_;
@@ -205,14 +219,34 @@ void MjpegTft::task_loop_() {
         ESP_LOGW(TAG, "Stream interrupted, reconnecting");
         this->errors_++;
         this->disconnect_();
+        this->fall_back_();
         continue;
       }
     }
     if (len > 0 && this->wanted_.load()) {
       this->show_frame_(data, len);
+      this->shown_since_connect_ = true;
       dirty = true;
     }
   }
+}
+
+// Switches to the fallback source when the primary one failed without showing a picture since it was (re)connected. A stream that ran and then broke off gets one plain reconnect first.
+bool MjpegTft::fall_back_() {
+  if (this->fallback_active_ || this->fallback_url_.empty() || this->shown_since_connect_)
+    return false;
+  ESP_LOGW(TAG, "No picture from %s, showing %s for %u s", this->url_.c_str(), this->fallback_url_.c_str(), (unsigned) (FALLBACK_RETRY_MS / 1000));
+  this->use_source_(true);
+  this->fallback_since_ms_ = millis();
+  return true;
+}
+
+// Must be called while disconnected.
+void MjpegTft::use_source_(bool fallback) {
+  this->fallback_active_ = fallback;
+  this->parse_url_(fallback ? this->fallback_url_ : this->url_);
+  this->scale_ = fallback ? this->fallback_scale_ : this->primary_scale_;
+  this->logged_connect_ = false;
 }
 
 void MjpegTft::show_frame_(const uint8_t *data, size_t len) {
@@ -473,12 +507,14 @@ void MjpegTft::fill_screen_(uint16_t color) {
 // HTTP / MJPEG (multipart/x-mixed-replace). HTTP/1.0 is requested so the server does not use chunked transfer encoding.
 // ---------------------------------------------------------------------------
 
-bool MjpegTft::parse_url_() {
+bool MjpegTft::parse_url_(const std::string &url) {
   std::string rest;
-  if (this->url_.compare(0, 7, "http://") == 0) {
-    rest = this->url_.substr(7);
-  } else if (this->url_.compare(0, 7, "rtsp://") == 0) {
-    rest = this->url_.substr(7);
+  this->rtsp_ = false;
+  this->port_ = 80;
+  if (url.compare(0, 7, "http://") == 0) {
+    rest = url.substr(7);
+  } else if (url.compare(0, 7, "rtsp://") == 0) {
+    rest = url.substr(7);
     this->rtsp_ = true;
     this->port_ = 554;
   } else {
@@ -523,7 +559,7 @@ bool MjpegTft::connect_() {
     return false;
   }
   struct timeval tv {};
-  tv.tv_sec = 5;
+  tv.tv_sec = 3;  // also how long a hanging source keeps the last picture before the fallback takes over
   lwip_setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   lwip_setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
   int one = 1;

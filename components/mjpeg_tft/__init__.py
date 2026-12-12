@@ -30,6 +30,8 @@ CONF_BEARER_TOKEN = "bearer_token"
 CONF_CROP_X = "crop_x"
 CONF_CROP_Y = "crop_y"
 CONF_COLOR_ORDER = "color_order"
+CONF_FALLBACK_URL = "fallback_url"
+CONF_FALLBACK_SCALE = "fallback_scale"
 
 mjpeg_tft_ns = cg.esphome_ns.namespace("mjpeg_tft")
 MjpegTft = mjpeg_tft_ns.class_("MjpegTft", cg.PollingComponent)
@@ -41,6 +43,8 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.GenerateID(): cv.declare_id(MjpegTft),
             cv.Required(CONF_URL): cv.url,
+            cv.Optional(CONF_FALLBACK_URL): cv.url,
+            cv.Optional(CONF_FALLBACK_SCALE): cv.one_of(1, 2, 4, 8, int=True),
             cv.Exclusive(CONF_USERNAME, "auth"): cv.string,
             cv.Optional(CONF_PASSWORD): cv.string,
             cv.Exclusive(CONF_BEARER_TOKEN, "auth"): cv.string,
@@ -73,6 +77,8 @@ async def to_code(config):
     await cg.register_component(var, config)
 
     cg.add(var.set_url(config[CONF_URL]))
+    if CONF_FALLBACK_URL in config:
+        cg.add(var.set_fallback(config[CONF_FALLBACK_URL], config.get(CONF_FALLBACK_SCALE, config[CONF_SCALE])))
     if CONF_USERNAME in config:
         cg.add(var.set_credentials(config[CONF_USERNAME], config.get(CONF_PASSWORD, "")))
     if CONF_BEARER_TOKEN in config:
