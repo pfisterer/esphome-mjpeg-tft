@@ -1,0 +1,114 @@
+# Doorbell display: shows the door camera's MJPEG stream on an ILI9488 (480x320) for 60 s after a ring/motion event.
+substitutions:
+  name: doorcam-display
+  friendly_name: Doorcam Display
+  mqtt_topic: home/doorbell
+  show_seconds: 60s
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+# Triggers: RING, MOTION or DISPLAY_ON published on the MQTT topic.
+mqtt:
+  broker: mqtt.local
+  username: !secret mqtt_username
+  password: !secret mqtt_password
+  client_id: ${name}
+  discovery: false # Home Assistant uses the native API
+  on_message:
+    - topic: ${mqtt_topic}
+      then:
+        - if:
+            condition:
+              lambda: 'return x == "RING" || x == "MOTION" || x == "DISPLAY_ON";'
+            then:
+              - logger.log:
+                  format: "MQTT trigger: %s"
+                  args: [x.c_str()]
+              - script.execute: show_doorcam
+
+external_components:
+  - source: github://pfisterer/esphome-mjpeg-tft
+    components: [mjpeg_tft]
+
+mjpeg_tft:
+  id: doorcam
+  url: http://camera.local:8080/0/mjpg/substream
+  username: admin
+  password: !secret camera_password
+  mosi_pin: GPIO23
+  clk_pin: GPIO18
+  cs_pin: GPIO15
+  dc_pin: GPIO2
+  reset_pin: GPIO4
+  spi_frequency: 40MHz
+  rotation: 90
+  max_frame_size: 65536
+  fps:
+    name: Frame rate
+
+output:
+  - platform: gpio
+    pin: GPIO21
+    id: backlight_output
+
+light:
+  - platform: binary
+    id: backlight
+    name: Backlight
+    output: backlight_output
+    restore_mode: ALWAYS_OFF
+
+script:
+  - id: show_doorcam
+    mode: restart # a new trigger extends the display time
+    then:
+      - mjpeg_tft.start: doorcam
+      - delay: 500ms # wait for the first frame before the backlight goes on
+      - light.turn_on: backlight
+      - delay: ${show_seconds}
+      - light.turn_off: backlight
+      - mjpeg_tft.stop: doorcam
+
+button:
+  - platform: template
+    name: Show camera
+    icon: mdi:doorbell-video
+    on_press:
+      - script.execute: show_doorcam
+  - platform: template
+    name: Hide camera
+    icon: mdi:monitor-off
+    on_press:
+      - script.stop: show_doorcam
+      - light.turn_off: backlight
+      - mjpeg_tft.stop: doorcam
+  - platform: restart
+    name: Restart
+
+sensor:
+  - platform: wifi_signal
+    name: WiFi signal
+    update_interval: 60s
+  - platform: uptime
+    name: Uptime

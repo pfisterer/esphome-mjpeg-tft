@@ -1,0 +1,98 @@
+"""Streams an MJPEG camera feed (multipart/x-mixed-replace over HTTP) directly onto an ILI9488 SPI display, without a framebuffer."""
+
+from esphome import automation, pins
+import esphome.codegen as cg
+from esphome.components import sensor
+from esphome.components.esp32 import add_idf_component
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_CLK_PIN,
+    CONF_CS_PIN,
+    CONF_DC_PIN,
+    CONF_ID,
+    CONF_MOSI_PIN,
+    CONF_PASSWORD,
+    CONF_RESET_PIN,
+    CONF_ROTATION,
+    CONF_URL,
+    CONF_USERNAME,
+    STATE_CLASS_MEASUREMENT,
+)
+
+DEPENDENCIES = ["network"]
+AUTO_LOAD = ["sensor"]
+
+CONF_SPI_FREQUENCY = "spi_frequency"
+CONF_SCALE = "scale"
+CONF_MAX_FRAME_SIZE = "max_frame_size"
+CONF_FPS = "fps"
+
+mjpeg_tft_ns = cg.esphome_ns.namespace("mjpeg_tft")
+MjpegTft = mjpeg_tft_ns.class_("MjpegTft", cg.PollingComponent)
+StartAction = mjpeg_tft_ns.class_("StartAction", automation.Action)
+StopAction = mjpeg_tft_ns.class_("StopAction", automation.Action)
+
+CONFIG_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.declare_id(MjpegTft),
+            cv.Required(CONF_URL): cv.url,
+            cv.Optional(CONF_USERNAME): cv.string,
+            cv.Optional(CONF_PASSWORD): cv.string,
+            cv.Required(CONF_MOSI_PIN): pins.internal_gpio_output_pin_number,
+            cv.Required(CONF_CLK_PIN): pins.internal_gpio_output_pin_number,
+            cv.Required(CONF_CS_PIN): pins.internal_gpio_output_pin_number,
+            cv.Required(CONF_DC_PIN): pins.internal_gpio_output_pin_number,
+            cv.Optional(CONF_RESET_PIN): pins.internal_gpio_output_pin_number,
+            cv.Optional(CONF_SPI_FREQUENCY, default="40MHz"): cv.All(cv.frequency, cv.int_range(min=1_000_000, max=80_000_000)),
+            cv.Optional(CONF_ROTATION, default=90): cv.one_of(0, 90, 180, 270, int=True),
+            cv.Optional(CONF_SCALE, default=1): cv.one_of(1, 2, 4, 8, int=True),
+            cv.Optional(CONF_MAX_FRAME_SIZE, default=65536): cv.int_range(min=8192, max=180000),
+            cv.Optional(CONF_FPS): sensor.sensor_schema(
+                unit_of_measurement="fps",
+                icon="mdi:camera-iris",
+                accuracy_decimals=1,
+                state_class=STATE_CLASS_MEASUREMENT,
+            ),
+        }
+    ).extend(cv.polling_component_schema("5s")),
+    cv.only_on_esp32,
+)
+
+
+async def to_code(config):
+    var = cg.new_Pvariable(config[CONF_ID])
+    await cg.register_component(var, config)
+
+    cg.add(var.set_url(config[CONF_URL]))
+    if CONF_USERNAME in config:
+        cg.add(var.set_credentials(config[CONF_USERNAME], config.get(CONF_PASSWORD, "")))
+    cg.add(var.set_pins(config[CONF_MOSI_PIN], config[CONF_CLK_PIN], config[CONF_CS_PIN], config[CONF_DC_PIN], config.get(CONF_RESET_PIN, -1)))
+    cg.add(var.set_spi_frequency(int(config[CONF_SPI_FREQUENCY])))
+    cg.add(var.set_rotation(config[CONF_ROTATION]))
+    cg.add(var.set_scale(config[CONF_SCALE]))
+    cg.add(var.set_max_frame_size(config[CONF_MAX_FRAME_SIZE]))
+    if CONF_FPS in config:
+        sens = await sensor.new_sensor(config[CONF_FPS])
+        cg.add(var.set_fps_sensor(sens))
+
+    cg.add_library("JPEGDEC", "1.8.4", "https://github.com/bitbank2/JPEGDEC#1.8.4")
+    # JPEGDEC pulls in esp-dsp headers for its ESP32-S3 SIMD path (same as ESPHome's runtime_image).
+    add_idf_component(name="espressif/esp-dsp", ref="1.8.2")
+
+
+ACTION_SCHEMA = automation.maybe_simple_id({cv.GenerateID(): cv.use_id(MjpegTft)})
+
+
+@automation.register_action("mjpeg_tft.start", StartAction, ACTION_SCHEMA, synchronous=True)
+async def start_action_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    return var
+
+
+@automation.register_action("mjpeg_tft.stop", StopAction, ACTION_SCHEMA, synchronous=True)
+async def stop_action_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    return var
