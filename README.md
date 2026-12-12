@@ -118,12 +118,14 @@ The component adds its own device to the bus and locks the bus only while drawin
         CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM: "64"
         CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM: "16"
         CONFIG_ESP_WIFI_RX_BA_WIN: "16"
+        CONFIG_LWIP_TCP_TMR_INTERVAL: "50"   # send delayed ACKs sooner; with a Linux server (e.g. go2rtc) the stream otherwise stalls at ~2 fps
   wifi:
     power_save_mode: none
   ```
 
   and keep `max_frame_size` small (e.g. `49152`) to leave RAM for it. Single images with a `Content-Length` are decoded straight from the socket and may be larger than `max_frame_size`.
 - The frame rate is often limited by the camera: motion defaults to `stream_maxrate 1`.
+- If the camera's own MJPEG encoder is unreliable, let [go2rtc](https://github.com/AlexxIT/go2rtc) transcode its H.264 stream, e.g. `einfahrt: ffmpeg:rtsp://user:pass@camera/Streaming/Channels/102#video=mjpeg#width=640#height=360#raw=-r 4`, and use `url: http://go2rtc-host:1984/api/stream.mjpeg?src=einfahrt`.
 - Tested with ESP32 (ESP-IDF framework) and ILI9488 (18 bit colour over SPI).
 
 ## License
